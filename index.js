@@ -164,5 +164,7 @@ client.once("ready", async () => {
   await poll(channel);
   setInterval(() => poll(channel), POLL_INTERVAL_MS);
 });
-
+// Keep-alive web server for Render
+const http = require("http");
+http.createServer((req, res) => res.end("Bot is running")).listen(process.env.PORT || 3000);
 client.login(DISCORD_TOKEN);
