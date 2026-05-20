@@ -1,0 +1,168 @@
+require("dotenv").config();
+const { Client, GatewayIntentBits, EmbedBuilder } = require("discord.js");
+const axios = require("axios");
+const fs = require("fs");
+
+// ── Config ────────────────────────────────────────────────────────────────────
+const DISCORD_TOKEN      = process.env.DISCORD_TOKEN;
+const DISCORD_CHANNEL_ID = process.env.DISCORD_CHANNEL_ID;
+const STEAM_API_KEY      = process.env.STEAM_API_KEY;
+const STEAM_USER_ID      = process.env.STEAM_USER_ID;
+const PRICE_THRESHOLD    = parseFloat(process.env.PRICE_THRESHOLD ?? "10");
+const POLL_INTERVAL_MS   = parseInt(process.env.POLL_INTERVAL_MS  ?? "300000");
+const CURRENCY_CODE      = process.env.CURRENCY_CODE ?? "us";
+const KNOWN_GAMES_FILE   = "./known_games.json";
+// ─────────────────────────────────────────────────────────────────────────────
+
+const client = new Client({ intents: [GatewayIntentBits.Guilds] });
+
+function loadKnownGames() {
+  try {
+    return new Set(JSON.parse(fs.readFileSync(KNOWN_GAMES_FILE, "utf8")));
+  } catch {
+    return new Set();
+  }
+}
+
+function saveKnownGames(set) {
+  fs.writeFileSync(KNOWN_GAMES_FILE, JSON.stringify([...set]));
+}
+
+async function getOwnedGames() {
+  const url = "https://api.steampowered.com/IPlayerService/GetOwnedGames/v1/";
+  const { data } = await axios.get(url, {
+    params: {
+      key: STEAM_API_KEY,
+      steamid: STEAM_USER_ID,
+      include_appinfo: true,
+      include_played_free_games: false,
+    },
+  });
+  return data.response?.games ?? [];
+}
+
+async function getGameDetails(appId) {
+  const url = "https://store.steampowered.com/api/appdetails";
+  const { data } = await axios.get(url, {
+    params: { appids: appId, cc: CURRENCY_CODE, filters: "price_overview,basic" },
+  });
+  const game = data?.[appId];
+  if (!game?.success) return null;
+  return game.data;
+}
+
+function parsePriceUSD(priceOverview) {
+  if (!priceOverview) return null;
+  return priceOverview.final / 100;
+}
+
+async function sendPurchaseAlert(channel, game, details, pricePaid) {
+  const storeUrl = `https://store.steampowered.com/app/${game.appid}`;
+  const thumb    = details?.header_image
+    ?? `https://cdn.cloudflare.steamstatic.com/steam/apps/${game.appid}/header.jpg`;
+
+  const priceDisplay = pricePaid.toLocaleString("en-US", {
+    style: "currency",
+    currency: details?.price_overview?.currency ?? "USD",
+  });
+
+  const embed = new EmbedBuilder()
+    .setColor(0x1b2838)
+    .setAuthor({ name: "🛒 New Steam Purchase Detected" })
+    .setTitle(game.name)
+    .setURL(storeUrl)
+    .setThumbnail(thumb)
+    .addFields(
+      { name: "💰 Price Paid", value: priceDisplay, inline: true },
+      { name: "🎮 App ID",     value: String(game.appid), inline: true },
+    )
+    .setFooter({ text: `Steam • ${new Date().toUTCString()}` });
+
+  if (details?.short_description) {
+    embed.setDescription(details.short_description.slice(0, 200) + "…");
+  }
+
+  await channel.send({ embeds: [embed] });
+  console.log(`[alert] Sent alert for "${game.name}" — ${priceDisplay}`);
+}
+
+async function poll(channel) {
+  console.log(`[poll] Checking Steam library for ${STEAM_USER_ID}…`);
+  let knownGames = loadKnownGames();
+
+  let games;
+  try {
+    games = await getOwnedGames();
+  } catch (err) {
+    console.error("[poll] Failed to fetch owned games:", err.message);
+    return;
+  }
+
+  if (knownGames.size === 0) {
+    games.forEach((g) => knownGames.add(g.appid));
+    saveKnownGames(knownGames);
+    console.log(`[poll] First run: seeded ${knownGames.size} known games.`);
+    return;
+  }
+
+  const newGames = games.filter((g) => !knownGames.has(g.appid));
+
+  if (newGames.length === 0) {
+    console.log("[poll] No new games found.");
+    return;
+  }
+
+  console.log(`[poll] Found ${newGames.length} new game(s). Checking prices…`);
+
+  for (const game of newGames) {
+    knownGames.add(game.appid);
+
+    let details = null;
+    let pricePaid = 0;
+
+    try {
+      details = await getGameDetails(game.appid);
+      pricePaid = parsePriceUSD(details?.price_overview) ?? 0;
+    } catch (err) {
+      console.error(`[poll] Could not fetch details for ${game.name}:`, err.message);
+    }
+
+    console.log(`[poll] "${game.name}" — $${pricePaid.toFixed(2)} (threshold: $${PRICE_THRESHOLD})`);
+
+    if (pricePaid >= PRICE_THRESHOLD) {
+      try {
+        await sendPurchaseAlert(channel, game, details, pricePaid);
+      } catch (err) {
+        console.error(`[poll] Failed to send alert for ${game.name}:`, err.message);
+      }
+    }
+
+    await new Promise((r) => setTimeout(r, 1500));
+  }
+
+  saveKnownGames(knownGames);
+}
+
+client.once("ready", async () => {
+  console.log(`[bot] Logged in as ${client.user.tag}`);
+
+  const channel = await client.channels.fetch(DISCORD_CHANNEL_ID).catch(() => null);
+  if (!channel) {
+    console.error("[bot] Could not find Discord channel. Check DISCORD_CHANNEL_ID.");
+    process.exit(1);
+  }
+
+  try {
+    await getOwnedGames();
+  } catch (err) {
+    console.error("[bot] Steam API test failed:", err.message);
+    process.exit(1);
+  }
+
+  console.log(`[bot] Polling every ${POLL_INTERVAL_MS / 1000}s | threshold $${PRICE_THRESHOLD}`);
+
+  await poll(channel);
+  setInterval(() => poll(channel), POLL_INTERVAL_MS);
+});
+
+client.login(DISCORD_TOKEN);
