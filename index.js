@@ -56,6 +56,21 @@ function parsePriceUSD(priceOverview) {
   return priceOverview.final / 100;
 }
 
+async function getSteamUserInfo() {
+  const url = "https://api.steampowered.com/ISteamUser/GetPlayerSummaries/v2/";
+  const { data } = await axios.get(url, {
+    params: {
+      key: STEAM_API_KEY,
+      steamids: STEAM_USER_ID,
+    },
+  });
+  const player = data?.response?.players?.[0];
+  return {
+    name: player?.personaname ?? "Unknown",
+    avatar: player?.avatarfull ?? null,
+  };
+}
+
 async function sendPurchaseAlert(channel, game, details, pricePaid) {
   const storeUrl = `https://store.steampowered.com/app/${game.appid}`;
   const thumb    = details?.header_image
@@ -66,9 +81,11 @@ async function sendPurchaseAlert(channel, game, details, pricePaid) {
     currency: details?.price_overview?.currency ?? "USD",
   });
 
+  const user = await getSteamUserInfo();
+
   const embed = new EmbedBuilder()
     .setColor(0x1b2838)
-    .setAuthor({ name: "🛒 New Steam Purchase Detected" })
+    .setAuthor({ name: `${user.name} just bought a game`, iconURL: user.avatar })
     .setTitle(game.name)
     .setURL(storeUrl)
     .setThumbnail(thumb)
