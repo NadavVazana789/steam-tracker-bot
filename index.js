@@ -1,44 +1,219 @@
 require("dotenv").config();
+
 const { Client, GatewayIntentBits, EmbedBuilder } = require("discord.js");
 const axios = require("axios");
+const crypto = require("crypto");
 const fs = require("fs");
+const path = require("path");
 
-// ── Config ────────────────────────────────────────────────────────────────────
-const DISCORD_TOKEN      = process.env.DISCORD_TOKEN;
+// -- Config -------------------------------------------------------------------
+const DISCORD_TOKEN = process.env.DISCORD_TOKEN;
 const DISCORD_CHANNEL_ID = process.env.DISCORD_CHANNEL_ID;
-const STEAM_API_KEY      = process.env.STEAM_API_KEY;
-const STEAM_USER_IDS     = process.env.STEAM_USER_ID.split(",").map(id => id.trim());
-const PRICE_THRESHOLD    = parseFloat(process.env.PRICE_THRESHOLD ?? "10");
-const POLL_INTERVAL_MS   = parseInt(process.env.POLL_INTERVAL_MS  ?? "300000");
-const CURRENCY_CODE      = process.env.CURRENCY_CODE ?? "us";
-const KNOWN_GAMES_FILE   = "./known_games.json";
-// ─────────────────────────────────────────────────────────────────────────────
+const STEAM_API_KEY = process.env.STEAM_API_KEY;
+const STEAM_USER_IDS = [
+  ...new Set(
+    (process.env.STEAM_USER_ID ?? "")
+      .split(",")
+      .map((id) => id.trim())
+      .filter(Boolean),
+  ),
+];
+const PRICE_THRESHOLD = parseNumberConfig("PRICE_THRESHOLD", 10, 0);
+const POLL_INTERVAL_MS = parseNumberConfig("POLL_INTERVAL_MS", 300_000, 1_000);
+const STEAM_API_TIMEOUT_MS = parseNumberConfig("STEAM_API_TIMEOUT_MS", 15_000, 1_000);
+const CURRENCY_CODE = process.env.CURRENCY_CODE ?? "us";
+const KNOWN_GAMES_FILE = path.resolve("./known_games.json");
+const STATE_VERSION = 2;
+const DELIVERY_IDLE_MS = 5_000;
+const DELIVERY_MAX_RETRY_MS = 300_000;
+const USER_INFO_CACHE_MS = 3_600_000;
+
+function parseNumberConfig(name, fallback, minimum) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === "") return fallback;
+
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < minimum) {
+    console.warn(`[config] Invalid ${name}=${JSON.stringify(raw)}; using ${fallback}.`);
+    return fallback;
+  }
+  return parsed;
+}
+
+if (!DISCORD_TOKEN || !DISCORD_CHANNEL_ID || !STEAM_API_KEY || STEAM_USER_IDS.length === 0) {
+  throw new Error(
+    "Missing required configuration. Check DISCORD_TOKEN, DISCORD_CHANNEL_ID, " +
+      "STEAM_API_KEY, and STEAM_USER_ID.",
+  );
+}
 
 const client = new Client({ intents: [GatewayIntentBits.Guilds] });
+const userInfoCache = new Map();
+let state = loadState();
 
-// ---------- Persistence ------------------------------------------------------
-function loadKnownGames(userId) {
+// -- State and outbox ---------------------------------------------------------
+function createEmptyState() {
+  return { version: STATE_VERSION, users: {} };
+}
+
+function ensureUserState(userId) {
+  if (!state.users[userId]) {
+    state.users[userId] = {
+      initialized: false,
+      knownGames: [],
+      alerts: {},
+    };
+  }
+
+  const user = state.users[userId];
+  user.initialized = Boolean(user.initialized);
+  user.knownGames = Array.isArray(user.knownGames)
+    ? [...new Set(user.knownGames.map(Number).filter(Number.isFinite))]
+    : [];
+  user.alerts = user.alerts && typeof user.alerts === "object" ? user.alerts : {};
+  return user;
+}
+
+function loadState() {
+  if (!fs.existsSync(KNOWN_GAMES_FILE)) return createEmptyState();
+
+  let data;
   try {
-    const data = JSON.parse(fs.readFileSync(KNOWN_GAMES_FILE, "utf8"));
-    return new Set(data[userId] ?? []);
-  } catch {
-    return new Set();
+    data = JSON.parse(fs.readFileSync(KNOWN_GAMES_FILE, "utf8"));
+  } catch (err) {
+    throw new Error(`Could not read ${KNOWN_GAMES_FILE}: ${err.message}`);
+  }
+
+  if (data?.version === STATE_VERSION && data.users && typeof data.users === "object") {
+    return data;
+  }
+
+  // Migrate the original { steamUserId: [appId, ...] } file in place.
+  const migrated = createEmptyState();
+  if (data && typeof data === "object" && !Array.isArray(data)) {
+    for (const [userId, appIds] of Object.entries(data)) {
+      if (!Array.isArray(appIds)) continue;
+      migrated.users[userId] = {
+        initialized: true,
+        knownGames: [...new Set(appIds.map(Number).filter(Number.isFinite))],
+        alerts: {},
+      };
+    }
+  }
+  console.log("[state] Migrated legacy known_games.json format.");
+  return migrated;
+}
+
+function saveState() {
+  state.version = STATE_VERSION;
+  state.updatedAt = new Date().toISOString();
+
+  const temporaryFile = `${KNOWN_GAMES_FILE}.${process.pid}.tmp`;
+  const payload = JSON.stringify(state);
+  let fileDescriptor;
+
+  try {
+    fileDescriptor = fs.openSync(temporaryFile, "w");
+    fs.writeFileSync(fileDescriptor, payload, "utf8");
+    fs.fsyncSync(fileDescriptor);
+    fs.closeSync(fileDescriptor);
+    fileDescriptor = undefined;
+    fs.renameSync(temporaryFile, KNOWN_GAMES_FILE);
+  } catch (err) {
+    if (fileDescriptor !== undefined) {
+      try {
+        fs.closeSync(fileDescriptor);
+      } catch {}
+    }
+    try {
+      fs.unlinkSync(temporaryFile);
+    } catch {}
+    throw err;
   }
 }
 
-function saveKnownGames(userId, set) {
-  let data = {};
-  try {
-    data = JSON.parse(fs.readFileSync(KNOWN_GAMES_FILE, "utf8"));
-  } catch {}
-  data[userId] = [...set];
-  fs.writeFileSync(KNOWN_GAMES_FILE, JSON.stringify(data));
+function alertNonce(userId, appId) {
+  return crypto.createHash("sha256").update(`${userId}:${appId}`).digest("hex").slice(0, 25);
 }
 
-// ---------- Steam helpers ----------------------------------------------------
+function queueNewGames(userId, games) {
+  const user = ensureUserState(userId);
+  const previousUserState = JSON.parse(JSON.stringify(user));
+  const knownGames = new Set(user.knownGames);
+
+  if (!user.initialized) {
+    for (const game of games) knownGames.add(game.appid);
+    user.knownGames = [...knownGames];
+    user.initialized = true;
+    try {
+      saveState();
+    } catch (err) {
+      state.users[userId] = previousUserState;
+      throw err;
+    }
+    console.log(`[poll] First run for ${userId}: seeded ${knownGames.size} known games.`);
+    return 0;
+  }
+
+  const newGames = games.filter((game) => !knownGames.has(game.appid));
+  if (newGames.length === 0) return 0;
+
+  for (const game of newGames) {
+    const appId = Number(game.appid);
+    const alertKey = String(appId);
+    knownGames.add(appId);
+
+    // Persist the alert before any profile, store, or Discord request. A
+    // duplicate poll sees the known app ID and cannot create another job.
+    if (!user.alerts[alertKey]) {
+      user.alerts[alertKey] = {
+        appId,
+        gameName: game.name ?? `Steam app ${appId}`,
+        status: "pending",
+        nonce: alertNonce(userId, appId),
+        detectedAt: new Date().toISOString(),
+        attempts: 0,
+        nextAttemptAt: 0,
+      };
+    }
+  }
+
+  user.knownGames = [...knownGames];
+  try {
+    saveState();
+  } catch (err) {
+    state.users[userId] = previousUserState;
+    throw err;
+  }
+  return newGames.length;
+}
+
+function findNextPendingAlert() {
+  const now = Date.now();
+  let next = null;
+  let nextWakeAt = Infinity;
+
+  for (const [userId, user] of Object.entries(state.users)) {
+    for (const [alertKey, alert] of Object.entries(user.alerts ?? {})) {
+      if (alert.status !== "pending") continue;
+
+      const dueAt = Number(alert.nextAttemptAt) || 0;
+      if (dueAt <= now && (!next || alert.detectedAt < next.alert.detectedAt)) {
+        next = { userId, alertKey, alert };
+      } else if (dueAt < nextWakeAt) {
+        nextWakeAt = dueAt;
+      }
+    }
+  }
+
+  return { next, nextWakeAt };
+}
+
+// -- Steam helpers ------------------------------------------------------------
 async function getOwnedGames(userId) {
   const url = "https://api.steampowered.com/IPlayerService/GetOwnedGames/v1/";
   const { data } = await axios.get(url, {
+    timeout: STEAM_API_TIMEOUT_MS,
     params: {
       key: STEAM_API_KEY,
       steamid: userId,
@@ -52,6 +227,7 @@ async function getOwnedGames(userId) {
 async function getGameDetails(appId) {
   const url = "https://store.steampowered.com/api/appdetails";
   const { data } = await axios.get(url, {
+    timeout: STEAM_API_TIMEOUT_MS,
     params: { appids: appId, cc: CURRENCY_CODE, filters: "price_overview,basic" },
   });
   const game = data?.[appId];
@@ -59,140 +235,201 @@ async function getGameDetails(appId) {
   return game.data;
 }
 
-function parsePriceUSD(priceOverview) {
-  if (!priceOverview) return null;
+function parsePrice(priceOverview) {
+  if (!priceOverview) return 0;
   return priceOverview.final / 100;
 }
 
 async function getSteamUserInfo(userId) {
+  const cached = userInfoCache.get(userId);
+  if (cached && Date.now() - cached.cachedAt < USER_INFO_CACHE_MS) return cached.user;
+
   const url = "https://api.steampowered.com/ISteamUser/GetPlayerSummaries/v2/";
   const { data } = await axios.get(url, {
-    params: {
-      key: STEAM_API_KEY,
-      steamids: userId,
-    },
+    timeout: STEAM_API_TIMEOUT_MS,
+    params: { key: STEAM_API_KEY, steamids: userId },
   });
   const player = data?.response?.players?.[0];
-  return {
+  const user = {
     name: player?.personaname ?? "Unknown",
     avatar: player?.avatarfull ?? null,
   };
+  userInfoCache.set(userId, { user, cachedAt: Date.now() });
+  return user;
 }
 
-// ---------- Discord helper ---------------------------------------------------
-async function sendPurchaseAlert(channel, game, details, pricePaid, userId) {
+// -- Discord delivery ---------------------------------------------------------
+async function sendPurchaseAlert(channel, alert, details, price, steamUser) {
+  const game = { appid: alert.appId, name: alert.gameName };
   const storeUrl = `https://store.steampowered.com/app/${game.appid}`;
-  const thumb    = details?.header_image
-    ?? `https://cdn.cloudflare.steamstatic.com/steam/apps/${game.appid}/header.jpg`;
-
-  const priceDisplay = pricePaid.toLocaleString("en-US", {
-    style: "currency",
-    currency: details?.price_overview?.currency ?? "USD",
-  });
-
-  const user = await getSteamUserInfo(userId);
+  const thumbnail =
+    details?.header_image ??
+    `https://cdn.cloudflare.steamstatic.com/steam/apps/${game.appid}/header.jpg`;
+  const currency = details?.price_overview?.currency ?? "USD";
+  const priceDisplay = price.toLocaleString("en-US", { style: "currency", currency });
+  const author = { name: `${steamUser.name} just bought a game` };
+  if (steamUser.avatar) author.iconURL = steamUser.avatar;
 
   const embed = new EmbedBuilder()
     .setColor(0x1b2838)
-    .setAuthor({ name: `${user.name} just bought a game`, iconURL: user.avatar })
+    .setAuthor(author)
     .setTitle(game.name)
     .setURL(storeUrl)
-    .setThumbnail(thumb)
+    .setThumbnail(thumbnail)
     .addFields(
       { name: "💰 Price Paid", value: priceDisplay, inline: true },
-      { name: "🎮 App ID",     value: String(game.appid), inline: true },
+      { name: "🎮 App ID", value: String(game.appid), inline: true },
     )
     .setFooter({ text: `Steam • ${new Date().toUTCString()}` });
 
   if (details?.short_description) {
-    embed.setDescription(details.short_description.slice(0, 200) + "…");
+    const description = details.short_description.slice(0, 200);
+    embed.setDescription(description + (details.short_description.length > 200 ? "…" : ""));
   }
 
-  await channel.send({ embeds: [embed] });
-  console.log(`[alert] Sent alert for "${game.name}" — ${priceDisplay}`);
+  console.log(`[delivery] Sending "${game.name}" with nonce ${alert.nonce}.`);
+  const message = await channel.send({
+    embeds: [embed],
+    nonce: alert.nonce,
+    enforceNonce: true,
+  });
+  console.log(`[alert] Sent alert for "${game.name}" — ${priceDisplay} (message ${message.id})`);
+  return message;
 }
 
-// ---------- Poll loop --------------------------------------------------------
-async function poll(channel, userId) {
+async function deliverAlert(channel, userId, alertKey, alert) {
+  alert.attempts = (Number(alert.attempts) || 0) + 1;
+  alert.lastAttemptAt = new Date().toISOString();
+
+  try {
+    const details = await getGameDetails(alert.appId);
+    const price = parsePrice(details?.price_overview);
+    console.log(
+      `[delivery] "${alert.gameName}" — $${price.toFixed(2)} (threshold: $${PRICE_THRESHOLD})`,
+    );
+
+    if (price < PRICE_THRESHOLD) {
+      alert.status = "skipped";
+      alert.skippedAt = new Date().toISOString();
+      alert.skipReason = `Price ${price} was below threshold ${PRICE_THRESHOLD}`;
+      saveState();
+      console.log(`[delivery] Skipped "${alert.gameName}" because it was below the threshold.`);
+      return;
+    }
+
+    const steamUser = await getSteamUserInfo(userId);
+    const message = await sendPurchaseAlert(channel, alert, details, price, steamUser);
+
+    // Only a confirmed Discord response transitions the durable job to sent.
+    alert.status = "sent";
+    alert.sentAt = new Date().toISOString();
+    alert.discordMessageId = message.id;
+    alert.lastError = null;
+    saveState();
+  } catch (err) {
+    const retryDelay = Math.min(
+      DELIVERY_MAX_RETRY_MS,
+      5_000 * 2 ** Math.min(alert.attempts - 1, 6),
+    );
+    alert.lastError = err.message;
+    alert.nextAttemptAt = Date.now() + retryDelay;
+
+    try {
+      saveState();
+    } catch (saveError) {
+      console.error(`[state] Failed to save retry state: ${saveError.message}`);
+    }
+    console.error(
+      `[delivery] Attempt ${alert.attempts} failed for ${userId}/${alertKey}: ${err.message}. ` +
+        `Retrying in ${Math.round(retryDelay / 1000)}s.`,
+    );
+  }
+}
+
+async function deliveryLoop(channel) {
+  console.log("[delivery] Durable outbox worker started.");
+
+  while (true) {
+    const { next, nextWakeAt } = findNextPendingAlert();
+    if (next) {
+      await deliverAlert(channel, next.userId, next.alertKey, next.alert);
+      continue;
+    }
+
+    const waitMs = Number.isFinite(nextWakeAt)
+      ? Math.max(250, Math.min(DELIVERY_IDLE_MS, nextWakeAt - Date.now()))
+      : DELIVERY_IDLE_MS;
+    await delay(waitMs);
+  }
+}
+
+// -- Polling ------------------------------------------------------------------
+async function pollUser(userId) {
   console.log(`[poll] Checking Steam library for ${userId}…`);
-  let knownGames = loadKnownGames(userId);
 
   let games;
   try {
     games = await getOwnedGames(userId);
   } catch (err) {
-    console.error(`[poll] Failed to fetch owned games for ${userId}:`, err.message);
+    console.error(`[poll] Failed to fetch owned games for ${userId}: ${err.message}`);
     return;
   }
 
-  if (knownGames.size === 0) {
-    games.forEach((g) => knownGames.add(g.appid));
-    saveKnownGames(userId, knownGames);
-    console.log(`[poll] First run for ${userId}: seeded ${knownGames.size} known games.`);
-    return;
-  }
-
-  const newGames = games.filter((g) => !knownGames.has(g.appid));
-
-  if (newGames.length === 0) {
-    console.log(`[poll] No new games for ${userId}.`);
-    return;
-  }
-
-  console.log(`[poll] Found ${newGames.length} new game(s) for ${userId}. Checking prices…`);
-
-  for (const game of newGames) {
-    knownGames.add(game.appid);
-
-    let details = null;
-    let pricePaid = 0;
-
-    try {
-      details = await getGameDetails(game.appid);
-      pricePaid = parsePriceUSD(details?.price_overview) ?? 0;
-    } catch (err) {
-      console.error(`[poll] Could not fetch details for ${game.name}:`, err.message);
+  try {
+    const wasInitialized = ensureUserState(userId).initialized;
+    const queued = queueNewGames(userId, games);
+    if (queued === 0 && wasInitialized) {
+      console.log(`[poll] No new games for ${userId}.`);
+    } else if (queued > 0) {
+      console.log(`[poll] Queued ${queued} durable alert(s) for ${userId}.`);
     }
-
-    console.log(`[poll] "${game.name}" — $${pricePaid.toFixed(2)} (threshold: $${PRICE_THRESHOLD})`);
-
-    if (pricePaid >= PRICE_THRESHOLD) {
-      try {
-        await sendPurchaseAlert(channel, game, details, pricePaid, userId);
-      } catch (err) {
-        console.error(`[poll] Failed to send alert for ${game.name}:`, err.message);
-      }
-    }
-
-    await new Promise((r) => setTimeout(r, 1500));
+  } catch (err) {
+    // Do not attempt delivery unless the pending job was saved successfully.
+    console.error(`[state] Failed to persist detected games for ${userId}: ${err.message}`);
   }
-
-  saveKnownGames(userId, knownGames);
 }
 
-// ---------- Bot startup ------------------------------------------------------
+async function pollLoop() {
+  console.log(`[poll] Serialized poll loop started; interval ${POLL_INTERVAL_MS}ms.`);
+
+  while (true) {
+    for (const userId of STEAM_USER_IDS) {
+      await pollUser(userId);
+    }
+    await delay(POLL_INTERVAL_MS);
+  }
+}
+
+function delay(milliseconds) {
+  return new Promise((resolve) => setTimeout(resolve, milliseconds));
+}
+
+// -- Startup ------------------------------------------------------------------
 client.once("ready", async () => {
   console.log(`[bot] Logged in as ${client.user.tag}`);
 
   const channel = await client.channels.fetch(DISCORD_CHANNEL_ID).catch(() => null);
-  if (!channel) {
-    console.error("[bot] Could not find Discord channel. Check DISCORD_CHANNEL_ID.");
+  if (!channel?.isSendable?.()) {
+    console.error("[bot] Discord channel was not found or is not sendable. Check DISCORD_CHANNEL_ID.");
     process.exit(1);
   }
 
-  console.log(`[bot] Monitoring ${STEAM_USER_IDS.length} user(s) | threshold $${PRICE_THRESHOLD}`);
+  for (const userId of STEAM_USER_IDS) ensureUserState(userId);
+  console.log(
+    `[bot] Monitoring ${STEAM_USER_IDS.length} user(s) | threshold $${PRICE_THRESHOLD} | ` +
+      `state ${KNOWN_GAMES_FILE}`,
+  );
 
-  const runAllPolls = async () => {
-    for (const userId of STEAM_USER_IDS) {
-      await poll(channel, userId);
-    }
-  };
-
-  await runAllPolls();
-  setInterval(runAllPolls, POLL_INTERVAL_MS);
+  void deliveryLoop(channel).catch((err) => {
+    console.error("[delivery] Outbox worker stopped unexpectedly:", err);
+    process.exit(1);
+  });
+  void pollLoop().catch((err) => {
+    console.error("[poll] Poll loop stopped unexpectedly:", err);
+    process.exit(1);
+  });
 });
 
-// Keep-alive web server for Render
 const http = require("http");
 http.createServer((req, res) => res.end("Bot is running")).listen(process.env.PORT || 3000);
 

@@ -1,2 +1,4 @@
 .env
 node_modules/
+known_games.json
+known_games.json.*.tmp
