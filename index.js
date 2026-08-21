@@ -1,6 +1,6 @@
 require("dotenv").config();
 
-const { Client, GatewayIntentBits, EmbedBuilder } = require("discord.js");
+const { Client, Events, GatewayIntentBits, EmbedBuilder } = require("discord.js");
 const axios = require("axios");
 const crypto = require("crypto");
 const fs = require("fs");
@@ -405,7 +405,7 @@ function delay(milliseconds) {
 }
 
 // -- Startup ------------------------------------------------------------------
-client.once("ready", async () => {
+client.once(Events.ClientReady, async () => {
   console.log(`[bot] Logged in as ${client.user.tag}`);
 
   const channel = await client.channels.fetch(DISCORD_CHANNEL_ID).catch(() => null);
