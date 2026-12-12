@@ -1,0 +1,16 @@
+# ponytail: temporary experiment, delete after the keep-alive test.
+# Same schedule as check.yml, but nothing ever calls the enable API on this one.
+# If this fires and check.yml's schedule doesn't, the keep-alive step is the problem.
+name: Schedule probe
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+
+permissions: {}
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "scheduled run fired"
