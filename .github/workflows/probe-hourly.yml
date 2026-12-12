@@ -3,6 +3,8 @@
 name: Probe hourly
 
 on:
+  push:
+    branches: [main]
   schedule:
     - cron: "41 * * * *"
 
