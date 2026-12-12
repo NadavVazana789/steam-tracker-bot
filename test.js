@@ -7,7 +7,7 @@ const os = require("os");
 const path = require("path");
 
 const INDEX = path.join(__dirname, "index.js");
-const ENV_KEYS = ["DISCORD_TOKEN", "DISCORD_CHANNEL_ID", "STEAM_API_KEY", "STEAM_USER_ID", "PRICE_THRESHOLD", "CURRENCY_CODE"];
+const ENV_KEYS = ["DISCORD_TOKEN", "DISCORD_CHANNEL_ID", "STEAM_API_KEY", "STEAM_USER_ID", "PRICE_THRESHOLD", "CURRENCY_CODE", "TEST_ALERT"];
 const BASE_ENV = { DISCORD_TOKEN: "t", DISCORD_CHANNEL_ID: "c", STEAM_API_KEY: "k", STEAM_USER_ID: "u1", PRICE_THRESHOLD: "10" };
 
 // Fresh state dir, env and module load (index.js reads env when loaded).
@@ -159,6 +159,31 @@ const game = (appid) => ({ appid, name: `Game ${appid}` });
   assert.equal(await run(), 0);
   assert.deepEqual(posts.map((p) => p.embeds[0].title), ["Game 21"]);
   assert.ok(detailUrls.every((url) => url.includes("cc=gb")));
+
+  // --- Test alert (manual run): user 1's most-played game is re-sent, labelled,
+  // even under the threshold; user 2 is untouched; the saved list has no duplicates.
+  main = fresh({ ...BASE_ENV, STEAM_USER_ID: "u1,u2", PRICE_THRESHOLD: "100", TEST_ALERT: "true" });
+  owned = {
+    u1: [
+      { appid: 1, name: "A", playtime_forever: 5 },
+      { appid: 2, name: "Most played", playtime_forever: 900 },
+      { appid: 3, name: "C", playtime_forever: 50 },
+    ],
+    u2: [game(10)],
+  };
+  details = { 2: { price_overview: { final: 999, currency: "USD" } } };
+  players = { u1: { personaname: "Nadav" } };
+  assert.equal(await run(), 0); // first run only seeds
+  assert.equal(posts.length, 0);
+  assert.equal(await run(), 0);
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].embeds[0].title, "Most played");
+  assert.equal(posts[0].embeds[0].author.name, "🧪 TEST — Nadav just bought a game");
+  assert.deepEqual([...known("u1")].sort(), [1, 2, 3]);
+  assert.deepEqual(known("u2"), [10]);
+  owned.u1 = []; // nothing to test with: no alert, no error
+  assert.equal(await run(), 0);
+  assert.equal(posts.length, 0);
 
   // --- Bad config is rejected before any request.
   for (const key of ["DISCORD_TOKEN", "DISCORD_CHANNEL_ID", "STEAM_API_KEY", "STEAM_USER_ID"]) {

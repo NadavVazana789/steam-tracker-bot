@@ -4,6 +4,11 @@ on:
   schedule:
     - cron: "*/5 * * * *" # GitHub often starts these a few minutes late
   workflow_dispatch:
+    inputs:
+      test_alert:
+        description: "Send a TEST alert for user 1's most-played game (checks Steam, Discord and saved state for real)"
+        type: boolean
+        default: false
 
 permissions:
   actions: write # for the keep-alive step
@@ -35,6 +40,7 @@ jobs:
           STEAM_USER_ID: ${{ secrets.STEAM_USER_ID }}
           PRICE_THRESHOLD: ${{ secrets.PRICE_THRESHOLD }}
           CURRENCY_CODE: ${{ secrets.CURRENCY_CODE }}
+          TEST_ALERT: ${{ inputs.test_alert }}
 
       # Saved even after a failed run, so games already alerted on stay known.
       - uses: actions/cache/save@v6

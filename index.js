@@ -15,6 +15,7 @@ const STEAM_USER_IDS = [
 ];
 const PRICE_THRESHOLD = Number(process.env.PRICE_THRESHOLD || 10);
 const CURRENCY_CODE = process.env.CURRENCY_CODE || "us";
+const TEST_ALERT = process.env.TEST_ALERT === "true"; // manual run: re-alert user 1's most-played game
 const STATE_FILE = "known_games.json"; // { steamUserId: [appId, ...] }, kept in the Actions cache
 
 async function getJson(url, params) {
@@ -59,7 +60,10 @@ async function sendAlert(userId, game, details, price) {
   const currency = details?.price_overview?.currency ?? "USD";
   const embed = {
     color: 0x1b2838,
-    author: { name: `${player?.personaname ?? "Unknown"} just bought a game`, icon_url: player?.avatarfull },
+    author: {
+      name: `${game.test ? "🧪 TEST — " : ""}${player?.personaname ?? "Unknown"} just bought a game`,
+      icon_url: player?.avatarfull,
+    },
     title: game.name,
     url: `https://store.steampowered.com/app/${game.appid}`,
     thumbnail: {
@@ -109,13 +113,22 @@ async function main() {
         continue;
       }
 
+      if (TEST_ALERT && index === 0 && games.length > 0) {
+        // Pretend the most-played game was just bought, so a manual run exercises
+        // the real Steam -> Discord -> saved-state path without a real purchase.
+        const test = games.reduce((a, b) => (b.playtime_forever > a.playtime_forever ? b : a));
+        test.test = true;
+        state[userId] = state[userId].filter((appId) => appId !== test.appid);
+        console.log(`[${label}] Test alert for "${test.name}".`);
+      }
+
       const known = new Set(state[userId]);
       const newGames = games.filter((game) => !known.has(game.appid));
       console.log(`[${label}] ${newGames.length} new game(s).`);
       for (const game of newGames) {
         const details = await getGameDetails(game.appid);
         const price = (details?.price_overview?.final ?? 0) / 100;
-        if (price >= PRICE_THRESHOLD) await sendAlert(userId, game, details, price);
+        if (game.test || price >= PRICE_THRESHOLD) await sendAlert(userId, game, details, price);
         // Marked known only after a send or a skip, so a failed send retries next run.
         state[userId].push(game.appid);
         save();
