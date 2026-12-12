@@ -431,6 +431,29 @@ client.once(Events.ClientReady, async () => {
 });
 
 const http = require("http");
-http.createServer((req, res) => res.end("Bot is running")).listen(process.env.PORT || 3000);
+// UptimeRobot's keyword monitor alerts when "Bot is running" is missing.
+http
+  .createServer((req, res) => res.end(client.isReady() ? "Bot is running" : "Bot not logged in"))
+  .listen(process.env.PORT || 3000);
+
+// Render shares outbound IPs between customers; when Discord's Cloudflare blocks
+// one, login hangs with no error. Log Discord's real answer and exit so Render restarts us.
+client.rest.on("rateLimited", (info) => console.warn("[discord] Rate limited:", JSON.stringify(info)));
+setTimeout(async () => {
+  if (client.isReady()) return;
+  try {
+    const res = await fetch("https://discord.com/api/v10/gateway/bot", {
+      headers: { Authorization: `Bot ${DISCORD_TOKEN}` },
+    });
+    const body = (await res.text()).slice(0, 300);
+    console.error(
+      `[bot] Not logged in after 60s. Discord /gateway/bot -> ${res.status} ` +
+        `${res.headers.get("content-type")}: ${body}`,
+    );
+  } catch (err) {
+    console.error(`[bot] Not logged in after 60s; Discord unreachable: ${err.message}`);
+  }
+  process.exit(1);
+}, 60_000);
 
 client.login(DISCORD_TOKEN);
