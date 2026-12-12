@@ -2,7 +2,8 @@ name: Steam purchase check
 
 on:
   schedule:
-    - cron: "*/5 * * * *" # GitHub often starts these a few minutes late
+    # Off the :00/:05 minutes every other repo uses; GitHub drops runs at busy minutes.
+    - cron: "3-58/5 * * * *"
   workflow_dispatch:
     inputs:
       test_alert:

@@ -1,0 +1,15 @@
+# ponytail: temporary experiment, delete after it reports.
+# Same off-peak cron as check.yml, but nothing calls the enable API on this one.
+name: Probe offset
+
+on:
+  schedule:
+    - cron: "3-58/5 * * * *"
+
+permissions: {}
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "offset schedule fired"

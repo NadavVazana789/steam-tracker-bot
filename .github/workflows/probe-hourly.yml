@@ -1,0 +1,15 @@
+# ponytail: temporary experiment, delete after it reports.
+# Once an hour at a quiet minute: does this repo get any scheduled run at all?
+name: Probe hourly
+
+on:
+  schedule:
+    - cron: "41 * * * *"
+
+permissions: {}
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "hourly schedule fired"
