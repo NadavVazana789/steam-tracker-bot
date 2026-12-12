@@ -38,8 +38,9 @@ jobs:
           DISCORD_CHANNEL_ID: ${{ secrets.DISCORD_CHANNEL_ID }}
           STEAM_API_KEY: ${{ secrets.STEAM_API_KEY }}
           STEAM_USER_ID: ${{ secrets.STEAM_USER_ID }}
-          PRICE_THRESHOLD: ${{ secrets.PRICE_THRESHOLD }}
-          CURRENCY_CODE: ${{ secrets.CURRENCY_CODE }}
+          # Plain variables, not secrets: GitHub masks secret text everywhere in the logs.
+          PRICE_THRESHOLD: ${{ vars.PRICE_THRESHOLD }}
+          CURRENCY_CODE: ${{ vars.CURRENCY_CODE }}
           TEST_ALERT: ${{ inputs.test_alert }}
 
       # Saved even after a failed run, so games already alerted on stay known.
